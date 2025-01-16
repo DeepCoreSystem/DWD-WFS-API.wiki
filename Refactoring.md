@@ -175,33 +175,119 @@ class DwdWarningsBase:
     Attributes:
         data_valid (bool): Flag indicating whether the data is valid.
         last_update (Optional[datetime]): The local timestamp of the last update.
+        warncell_id (Optional[int]): The ID of the selected warning cell.
+        warncell_name (Optional[str]): The name of the selected warning cell.
     """
 
     def __init__(self):
         """Initialize the base warning class."""
         self.data_valid = False
         self.last_update = None
+        self.warncell_id = None
+        self.warncell_name = None
+        self._query = None
 
-    def _parse_timestamp(self, timestamp: str) -> None:
+    def __bool__(self) -> bool:
+        """Return the data_valid attribute."""
+        return self.data_valid
+
+    def __len__(self) -> int:
+        """Return the total number of current and expected warnings."""
+        if self.data_valid:
+            return len(self.current_warnings) + len(self.expected_warnings)
+        return 0
+
+    def __str__(self) -> str:
+        """Return a short overview of the current status."""
+        if self.data_valid:
+            return (
+                f"{len(self.current_warnings)} current and {len(self.expected_warnings)} expected "
+                f"warnings issued by DWD for '{self.warncell_name}'"
+            )
+        return "No valid data available"
+
+    def update(self) -> None:
+        """Update the warning data by querying the DWD server."""
+        if self._query is None:
+            return
+
+        json_data = query_dwd(**self._query)
+
+        if json_data is not None:
+            self._parse_result(json_data)
+        else:
+            self.data_valid = False
+            self.last_update = None
+
+    def _parse_result(self, json_obj: Dict[str, Any]) -> None:
         """
-        Parse and set the last update timestamp.
+        Parse the JSON response from the DWD server.
 
         Args:
-            timestamp: A string representing the UTC timestamp.
+            json_obj: The JSON response from the DWD server.
         """
-        self.last_update = convert_utc_to_local(timestamp)
+        try:
+            if json_obj["timeStamp"]:
+                self.last_update = convert_utc_to_local(json_obj["timeStamp"])
+            else:
+                self.last_update = datetime.now().astimezone()
 
-    def _convert_warning_data(self, data_in: Dict[str, Any]) -> Dict[str, Any]:
+            if json_obj["numberReturned"]:
+                self._process_warnings(json_obj["features"])
+                self.data_valid = True
+            else:
+                self.data_valid = False
+
+        except (KeyError, TypeError, ValueError):
+            self.data_valid = False
+            self.last_update = None
+
+    def _process_warnings(self, features: List[Dict[str, Any]]) -> None:
         """
-        Convert raw warning data into a standardized format.
+        Process the list of warnings from the DWD server.
 
         Args:
-            data_in: Raw warning data from DWD.
-
-        Returns:
-            A dictionary containing the converted warning data.
+            features: A list of features containing warning data.
         """
         raise NotImplementedError("Subclasses must implement this method.")
+
+    def _generate_query(self, identifier: Any) -> None:
+        """
+        Generate the query based on the identifier (ID, name, or location).
+
+        Args:
+            identifier: A valid warncell ID, name, or location (latitude, longitude).
+        """
+        query_mapping = {
+            "dwd:Warngebiete_Gemeinden": "dwd:Warnungen_Gemeinden",
+            "dwd:Warngebiete_Kreise": "dwd:Warnungen_Landkreise",
+            "dwd:Warngebiete_Binnenseen": "dwd:Warnungen_Binnenseen",
+            "dwd:Warngebiete_Kueste": "dwd:Warnungen_Kueste",
+        }
+
+        region_query = {}
+        if isinstance(identifier, int) or (isinstance(identifier, str) and identifier.isnumeric()):
+            region_query["CQL_FILTER"] = f"WARNCELLID='{identifier}'"
+        elif isinstance(identifier, str):
+            region_query["CQL_FILTER"] = f"NAME='{identifier}'"
+        elif isinstance(identifier, tuple):
+            region_query["CQL_FILTER"] = f"CONTAINS(SHAPE, Point({identifier[0]} {identifier[1]}))"
+
+        for region, mapping in query_mapping.items():
+            region_query["typeName"] = region
+            result = query_dwd(**region_query)
+            if result is not None and result["numberReturned"] > 0:
+                self.warncell_id = result["features"][0]["properties"]["WARNCELLID"]
+                self.warncell_name = result["features"][0]["properties"]["NAME"]
+                if result["numberReturned"] > 1:
+                    self.warncell_name += " (not unique, use ID!)"
+
+                self._query = {"typeName": mapping}
+                if region == "dwd:Warngebiete_Kreise":
+                    self._query["CQL_FILTER"] = f"GC_WARNCELLID='{self.warncell_id}'"
+                else:
+                    self._query["CQL_FILTER"] = f"WARNCELLID='{self.warncell_id}'"
+                break
 ```
 
 ---
